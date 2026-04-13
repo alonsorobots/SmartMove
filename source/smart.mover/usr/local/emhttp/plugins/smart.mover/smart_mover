@@ -1,0 +1,417 @@
+#!/bin/bash
+#
+# Smart Mover - I/O-Aware Cache Draining for Unraid
+# https://github.com/TODO/smart.mover
+#
+# Moves files from NVMe cache to array disks only when the target disk is idle.
+# Unlike cron-based movers, this daemon continuously monitors disk I/O and
+# opportunistically drains the cache during idle windows.
+
+PLUGIN_NAME="smart.mover"
+PLUGIN_DIR="/usr/local/emhttp/plugins/${PLUGIN_NAME}"
+CONFIG_FILE="/boot/config/plugins/${PLUGIN_NAME}/${PLUGIN_NAME}.cfg"
+DEFAULT_CONFIG="${PLUGIN_DIR}/default.cfg"
+PID_FILE="/var/run/smart_mover.pid"
+LOCK_FILE="/var/run/smart_mover.lock"
+DISKS_INI="/var/local/emhttp/disks.ini"
+VAR_INI="/var/local/emhttp/var.ini"
+SHARES_DIR="/boot/config/shares"
+NOTIFY_CMD="/usr/local/emhttp/webGui/scripts/notify"
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+
+log() {
+    local msg
+    msg="$(date '+%Y-%m-%d %H:%M:%S') $1"
+    echo "$msg" >> "$LOG_FILE"
+    logger -t smart_mover "$1"
+
+    # Rotate if log exceeds max lines
+    if [ -f "$LOG_FILE" ]; then
+        local lines
+        lines=$(wc -l < "$LOG_FILE")
+        if [ "$lines" -gt "$LOG_MAX_LINES" ]; then
+            local keep=$((LOG_MAX_LINES / 2))
+            tail -n "$keep" "$LOG_FILE" > "${LOG_FILE}.tmp"
+            mv "${LOG_FILE}.tmp" "$LOG_FILE"
+        fi
+    fi
+}
+
+notify() {
+    if [ "$NOTIFY" = "yes" ] && [ -x "$NOTIFY_CMD" ]; then
+        "$NOTIFY_CMD" -s "Smart Mover" -d "$1"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Config Loading
+# ---------------------------------------------------------------------------
+
+load_config() {
+    # Source defaults first, then user overrides
+    [ -f "$DEFAULT_CONFIG" ] && source "$DEFAULT_CONFIG"
+    [ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
+
+    # Map config keys to internal variables
+    ENABLED="${enabled:-yes}"
+    CACHE_THRESHOLD="${cacheThreshold:-60}"
+    EMERGENCY_THRESHOLD="${emergencyThreshold:-90}"
+    IO_THRESHOLD="${ioThreshold:-5000}"
+    CHECK_INTERVAL="${checkInterval:-30}"
+    TEST_MODE="${testMode:-no}"
+    SKIP_PARITY="${skipParity:-yes}"
+    NOTIFY="${notify:-yes}"
+    LOG_FILE="${logFile:-/tmp/smart_mover.log}"
+    LOG_MAX_LINES="${logMaxLines:-10000}"
+}
+
+# ---------------------------------------------------------------------------
+# Cache Usage
+# ---------------------------------------------------------------------------
+
+get_cache_percent() {
+    local mount_point="/mnt/cache"
+    if ! mountpoint -q "$mount_point" 2>/dev/null; then
+        echo "0"
+        return
+    fi
+    local fstype
+    fstype=$(findmnt -n -o FSTYPE "$mount_point" 2>/dev/null)
+    if [ "$fstype" = "zfs" ]; then
+        local pool_name
+        pool_name=$(findmnt -n -o SOURCE "$mount_point" 2>/dev/null)
+        zfs list -Hpo available,used "$pool_name" 2>/dev/null \
+            | awk '{printf "%d", ($2 / ($1 + $2)) * 100}'
+    else
+        df --output=pcent "$mount_point" 2>/dev/null | tail -n1 | tr -d '% '
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Parity Check Detection
+# ---------------------------------------------------------------------------
+
+is_parity_running() {
+    if [ "$SKIP_PARITY" != "yes" ]; then
+        return 1
+    fi
+    local pos
+    pos=$(grep -oP 'mdResyncPos="\K[^"]+' "$VAR_INI" 2>/dev/null)
+    [ -n "$pos" ] && [ "$pos" != "0" ]
+}
+
+# ---------------------------------------------------------------------------
+# Share -> Target Disk Resolution
+# ---------------------------------------------------------------------------
+
+# Given a share name, returns the /mnt/diskN path it should go to.
+# Falls back to /mnt/user0 (array FUSE layer) if we can't determine a single disk.
+get_target_for_share() {
+    local share_name="$1"
+    local cfg="${SHARES_DIR}/${share_name}.cfg"
+
+    if [ ! -f "$cfg" ]; then
+        return 1
+    fi
+
+    local use_cache
+    use_cache=$(grep -oP 'shareUseCache="\K[^"]+' "$cfg" 2>/dev/null)
+
+    # Only move files from shares that use cache with secondary storage
+    case "$use_cache" in
+        yes) ;;      # primary=cache, secondary=array -- this is what we move
+        *) return 1;; # "only", "no", "prefer", or empty -- don't touch
+    esac
+
+    local include
+    include=$(grep -oP 'shareInclude="\K[^"]+' "$cfg" 2>/dev/null)
+
+    if [ -n "$include" ] && [[ ! "$include" == *","* ]]; then
+        # Single disk target -- bypass FUSE for maximum performance
+        if [ -d "/mnt/${include}" ]; then
+            echo "/mnt/${include}"
+            return 0
+        fi
+    fi
+
+    # Multiple disks or no include -- let Unraid handle placement
+    echo "/mnt/user0"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Disk Device Resolution (for iostat)
+# ---------------------------------------------------------------------------
+
+# Maps /mnt/disk1 -> sde (the block device name) by reading disks.ini
+get_disk_device() {
+    local mount_path="$1"
+    local disk_name
+    disk_name=$(basename "$mount_path")
+
+    # Read disks.ini to find the device for this disk
+    awk -v target="$disk_name" '
+        /^\["[^"]+"\]/ {
+            gsub(/[\[\]"]/, "")
+            current = $0
+        }
+        /^device=/ {
+            if (current == target) {
+                gsub(/device=|"/, "")
+                print $0
+                exit
+            }
+        }
+    ' "$DISKS_INI" 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# I/O Activity Detection
+# ---------------------------------------------------------------------------
+
+# Returns 0 (true) if the disk is busy (read kB/s exceeds threshold)
+is_disk_busy() {
+    local device="$1"
+    if [ -z "$device" ]; then
+        return 1  # unknown device = assume not busy
+    fi
+
+    local read_kbs
+    read_kbs=$(iostat -d -y 1 1 "$device" 2>/dev/null \
+        | awk 'NR==4 {printf "%d", $3}')
+
+    [ -n "$read_kbs" ] && [ "$read_kbs" -gt "$IO_THRESHOLD" ]
+}
+
+# ---------------------------------------------------------------------------
+# File Moving
+# ---------------------------------------------------------------------------
+
+move_file() {
+    local src="$1"
+    local share_name="$2"
+    local rel_path="$3"
+    local target="$4"
+
+    local dest_dir="${target}/${share_name}/$(dirname "$rel_path")"
+
+    if [ "$TEST_MODE" = "yes" ]; then
+        log "[TEST] Would move: ${share_name}/${rel_path} -> ${target}"
+        return 0
+    fi
+
+    mkdir -p "$dest_dir"
+    if ionice -c 3 nice -n 19 rsync \
+        --archive --xattrs --hard-links --remove-source-files \
+        "$src" "${dest_dir}/"; then
+        log "Moved: ${share_name}/${rel_path} -> ${target}"
+        return 0
+    else
+        log "FAILED: ${share_name}/${rel_path} (rsync exit: $?)"
+        return 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Main Cycle
+# ---------------------------------------------------------------------------
+
+run_cycle() {
+    # Reload config each cycle so GUI changes take effect without restart
+    load_config
+
+    if [ "$ENABLED" != "yes" ]; then
+        return
+    fi
+
+    # Skip if parity check/rebuild is running
+    if is_parity_running; then
+        log "Parity operation in progress -- skipping cycle"
+        return
+    fi
+
+    local cache_pct
+    cache_pct=$(get_cache_percent)
+
+    if [ -z "$cache_pct" ] || [ "$cache_pct" -lt "$CACHE_THRESHOLD" ]; then
+        return
+    fi
+
+    local emergency=false
+    if [ "$cache_pct" -ge "$EMERGENCY_THRESHOLD" ]; then
+        emergency=true
+        log "EMERGENCY: Cache at ${cache_pct}% (>= ${EMERGENCY_THRESHOLD}%) -- forcing moves"
+    else
+        log "Cache at ${cache_pct}% (>= ${CACHE_THRESHOLD}%) -- starting moves"
+    fi
+
+    local files_moved=0
+    local files_failed=0
+    local files_skipped=0
+
+    # Build a list of shares that exist on cache
+    local share_dirs
+    share_dirs=$(find /mnt/cache -maxdepth 1 -mindepth 1 -type d 2>/dev/null)
+
+    for share_dir in $share_dirs; do
+        $RUNNING || break
+
+        local share_name
+        share_name=$(basename "$share_dir")
+
+        # Resolve where this share's files should go
+        local target
+        target=$(get_target_for_share "$share_name")
+        if [ $? -ne 0 ] || [ -z "$target" ]; then
+            continue
+        fi
+
+        # Get the block device for iostat checking
+        local disk_device=""
+        if [ "$target" != "/mnt/user0" ]; then
+            disk_device=$(get_disk_device "$(basename "$target")")
+        fi
+
+        # Find all files in this share's cache directory and move them
+        while IFS= read -r -d '' file; do
+            $RUNNING || break
+
+            local rel_path="${file#${share_dir}/}"
+
+            # I/O check (skip if disk is busy, unless emergency)
+            if ! $emergency && [ -n "$disk_device" ]; then
+                if is_disk_busy "$disk_device"; then
+                    files_skipped=$((files_skipped + 1))
+                    # Back off for this entire share -- disk is busy
+                    log "Disk ${disk_device} busy -- skipping ${share_name}"
+                    break
+                fi
+            fi
+
+            if move_file "$file" "$share_name" "$rel_path" "$target"; then
+                files_moved=$((files_moved + 1))
+            else
+                files_failed=$((files_failed + 1))
+            fi
+
+        done < <(find "$share_dir" -type f -print0 2>/dev/null)
+    done
+
+    # Summary
+    if [ $files_moved -gt 0 ] || [ $files_failed -gt 0 ]; then
+        local new_pct
+        new_pct=$(get_cache_percent)
+        local summary="Cycle complete: ${files_moved} moved, ${files_failed} failed, ${files_skipped} skipped (cache: ${cache_pct}% -> ${new_pct}%)"
+        log "$summary"
+        if [ $files_moved -gt 0 ]; then
+            notify "$summary"
+        fi
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Daemon Lifecycle
+# ---------------------------------------------------------------------------
+
+start_daemon() {
+    # Atomic lock
+    exec 200>"$LOCK_FILE"
+    if ! flock -n 200; then
+        echo "smart_mover: already running"
+        exit 1
+    fi
+
+    echo $$ > "$PID_FILE"
+    load_config
+
+    log "Daemon started (pid $$, interval ${CHECK_INTERVAL}s, threshold ${CACHE_THRESHOLD}%)"
+    if [ "$TEST_MODE" = "yes" ]; then
+        log "WARNING: Test mode is ON -- no files will actually be moved"
+    fi
+
+    RUNNING=true
+    trap 'RUNNING=false; log "Shutdown signal received -- finishing current operation"' SIGTERM SIGINT
+
+    while $RUNNING; do
+        run_cycle
+        # Sleep in small increments so we respond to signals promptly
+        local waited=0
+        while $RUNNING && [ $waited -lt "$CHECK_INTERVAL" ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+    done
+
+    rm -f "$PID_FILE"
+    log "Daemon stopped"
+}
+
+stop_daemon() {
+    if [ ! -f "$PID_FILE" ]; then
+        echo "smart_mover: not running"
+        exit 0
+    fi
+    local pid
+    pid=$(cat "$PID_FILE")
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid"
+        echo "smart_mover: sent SIGTERM to $pid"
+        # Wait up to 10 seconds for graceful shutdown
+        local i=0
+        while [ $i -lt 10 ] && kill -0 "$pid" 2>/dev/null; do
+            sleep 1
+            i=$((i + 1))
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            kill -KILL "$pid"
+            echo "smart_mover: force killed $pid"
+        fi
+    fi
+    rm -f "$PID_FILE"
+    echo "smart_mover: stopped"
+}
+
+status_daemon() {
+    if [ -f "$PID_FILE" ]; then
+        local pid
+        pid=$(cat "$PID_FILE")
+        if kill -0 "$pid" 2>/dev/null; then
+            echo "smart_mover: running (pid $pid)"
+            exit 0
+        else
+            echo "smart_mover: stale pid file (process $pid not found)"
+            rm -f "$PID_FILE"
+            exit 1
+        fi
+    else
+        echo "smart_mover: not running"
+        exit 1
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Entry Point
+# ---------------------------------------------------------------------------
+
+case "${1:-start}" in
+    start)
+        start_daemon
+        ;;
+    stop)
+        stop_daemon
+        ;;
+    restart)
+        stop_daemon
+        start_daemon
+        ;;
+    status)
+        status_daemon
+        ;;
+    *)
+        echo "Usage: smart_mover {start|stop|restart|status}"
+        exit 1
+        ;;
+esac

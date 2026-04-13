@@ -1,0 +1,132 @@
+<?xml version='1.0' standalone='yes'?>
+<!DOCTYPE PLUGIN [
+<!ENTITY name        "smart.mover">
+<!ENTITY author      "smart-mover">
+<!ENTITY version     "2026.04.12">
+<!ENTITY md5         "7d550ad01c476bbef5e3f937430db092">
+<!ENTITY launch      "Settings/SmartMover">
+<!ENTITY plugdir     "/usr/local/emhttp/plugins/&name;">
+<!ENTITY github      "alonsorobots/SmartMove">
+<!ENTITY branch      "main">
+<!ENTITY pluginURL   "https://raw.githubusercontent.com/&github;/&branch;/plugins/&name;.plg">
+]>
+
+<PLUGIN  name="&name;"
+         author="&author;"
+         version="&version;"
+         launch="&launch;"
+         pluginURL="&pluginURL;"
+         icon="bolt"
+         min="6.9.0"
+>
+
+<CHANGES>
+### &version;
+- Initial release
+- I/O-aware cache draining: moves files only when target disks are idle
+- iostat-based disk activity monitoring
+- Emergency mode: force-drain when cache is critically full
+- Parity check detection: pauses during parity operations
+- Test mode (dry run) for safe first-time setup
+- Unraid notification support
+- Clean signal handling with graceful shutdown
+</CHANGES>
+
+<!-- PRE-INSTALL: Version check -->
+<FILE Run="/usr/bin/php">
+<INLINE>
+<![CDATA[
+<?php
+$version = parse_ini_file("/etc/unraid-version");
+if (version_compare($version['version'], "6.9.0", "<")) {
+    echo "Smart Mover requires Unraid 6.9.0 or later.\n";
+    exit(1);
+}
+echo "Unraid v{$version['version']} -- OK\n";
+?>
+]]>
+</INLINE>
+</FILE>
+
+<!-- PRE-INSTALL: Remove old packages -->
+<FILE Run="/bin/bash">
+<INLINE>
+rm -f $(ls /boot/config/plugins/&name;/&name;*.txz 2>/dev/null | grep -v '&version;')
+</INLINE>
+</FILE>
+
+<!-- INSTALL: Download and install package -->
+<FILE Name="/boot/config/plugins/&name;/&name;-&version;-x86_64-1.txz" Run="upgradepkg --install-new">
+<URL>https://github.com/&github;/raw/&branch;/archive/&name;-&version;-x86_64-1.txz</URL>
+<MD5>&md5;</MD5>
+</FILE>
+
+<!-- POST-INSTALL: Setup -->
+<FILE Run="/bin/bash">
+<INLINE>
+echo ""
+echo "-----------------------------------------------------------"
+echo " Smart Mover v&version; -- Post-install setup"
+echo "-----------------------------------------------------------"
+
+# Create config directory
+mkdir -p /boot/config/plugins/&name;
+
+# Create default config if none exists
+if [ ! -f /boot/config/plugins/&name;/&name;.cfg ]; then
+    cp &plugdir;/default.cfg /boot/config/plugins/&name;/&name;.cfg
+    echo " Created default config"
+fi
+
+# Set permissions
+chmod +x &plugdir;/smart_mover
+chmod +x &plugdir;/smart_mover.php
+
+# Start daemon if enabled
+source /boot/config/plugins/&name;/&name;.cfg
+if [ "${enabled:-yes}" = "yes" ]; then
+    # Only start if array is running
+    mdState=$(grep -oP 'mdState="\K[^"]+' /var/local/emhttp/var.ini 2>/dev/null)
+    if [ "$mdState" = "STARTED" ]; then
+        nohup &plugdir;/smart_mover start > /dev/null 2>&amp;1 &amp;
+        echo " Daemon started"
+    else
+        echo " Array not started -- daemon will start when array starts"
+    fi
+fi
+
+echo " Installation complete!"
+echo "-----------------------------------------------------------"
+echo ""
+</INLINE>
+</FILE>
+
+<!-- REMOVE -->
+<FILE Run="/bin/bash" Method="remove">
+<INLINE>
+echo "Removing Smart Mover..."
+
+# Stop daemon
+if [ -f /var/run/smart_mover.pid ]; then
+    pid=$(cat /var/run/smart_mover.pid)
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid"
+        sleep 3
+        kill -0 "$pid" 2>/dev/null &amp;&amp; kill -KILL "$pid"
+    fi
+fi
+rm -f /var/run/smart_mover.pid /var/run/smart_mover.lock
+
+# Remove package
+removepkg &name;-&version;-x86_64-1 2>/dev/null
+
+# Remove plugin directory
+rm -rf &plugdir;
+
+# Note: user config at /boot/config/plugins/&name;/ is preserved
+
+echo "Smart Mover removed. Config preserved at /boot/config/plugins/&name;/"
+</INLINE>
+</FILE>
+
+</PLUGIN>

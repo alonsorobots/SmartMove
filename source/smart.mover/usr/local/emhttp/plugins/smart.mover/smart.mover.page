@@ -1,0 +1,223 @@
+Menu="Scheduler:3"
+Title="Smart Mover"
+Tag="bolt"
+---
+<?PHP
+$plugin = 'smart.mover';
+$cfg = parse_plugin_cfg($plugin);
+$version = $cfg['version'] ?? '0.0.1';
+$pidFile = '/var/run/smart_mover.pid';
+$daemonRunning = false;
+if (file_exists($pidFile)) {
+    $pid = trim(file_get_contents($pidFile));
+    $daemonRunning = posix_kill((int)$pid, 0);
+}
+?>
+
+<div class="title">
+  <span class="left"><i class="fa fa-bolt title"></i> Smart Mover - I/O-Aware Cache Draining</span>
+  <span class="right">v<?=$version?></span>
+</div>
+
+<div id="smart-mover-status" style="
+    background-color: var(--title-header-background-color);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 15px 20px;
+    margin-bottom: 15px;
+    display: flex;
+    align-items: center;
+    gap: 30px;
+    flex-wrap: wrap;
+">
+    <div>
+        <strong>Daemon:</strong>
+        <span id="statusIndicator" style="color: <?=$daemonRunning ? 'var(--ui-color-success-700)' : 'var(--warning)'?>">
+            <?=$daemonRunning ? 'Running' : 'Stopped'?>
+        </span>
+        <span id="statusSpinner" class="fa fa-spinner fa-spin" style="visibility: <?=$daemonRunning ? 'visible' : 'hidden'?>; margin-left: 5px;"></span>
+    </div>
+    <div><strong>Cache:</strong> <span id="cachePercent">--</span>%</div>
+    <div><strong>Files moved:</strong> <span id="filesMoved">--</span></div>
+    <div><strong>Last move:</strong> <span id="lastMove">--</span></div>
+</div>
+
+<form markdown="1" method="POST" action="/update.php" target="progressFrame">
+<input type="hidden" name="#file" value="<?=$plugin?>/<?=$plugin?>.cfg">
+
+_(Enabled)_:
+: <select name="enabled">
+  <?=mk_option($cfg['enabled'],"yes",_('Yes'))?>
+  <?=mk_option($cfg['enabled'],"no",_('No'))?>
+  </select>
+
+:smart_mover_enabled:
+<blockquote class="inline_help">
+<p>Enable or disable the Smart Mover daemon. When enabled, it continuously monitors your cache drive
+and moves files to the array whenever target disks are idle.</p>
+</blockquote>
+:end
+
+_(Cache Threshold)_:
+: <select name="cacheThreshold">
+  <?for ($i=10; $i<=90; $i+=5):?>
+  <?=mk_option($cfg['cacheThreshold'],"$i","$i %")?>
+  <?endfor?>
+  </select>
+
+:smart_mover_threshold:
+<blockquote class="inline_help">
+<p>Start moving files when cache usage exceeds this percentage. Files are only moved when
+the target disk is idle (no significant read activity).</p>
+</blockquote>
+:end
+
+_(Emergency Threshold)_:
+: <select name="emergencyThreshold">
+  <?for ($i=50; $i<=99; $i+=5):?>
+  <?=mk_option($cfg['emergencyThreshold'],"$i","$i %")?>
+  <?endfor?>
+  </select>
+
+:smart_mover_emergency:
+<blockquote class="inline_help">
+<p>When cache usage reaches this level, files are moved <strong>regardless of disk I/O activity</strong>.
+This prevents the cache from filling up completely, which would cause write failures.
+Set this higher than the Cache Threshold.</p>
+</blockquote>
+:end
+
+_(I/O Sensitivity)_:
+: <select name="ioThreshold">
+  <?=mk_option($cfg['ioThreshold'],"1000","1 MB/s (very sensitive)")?>
+  <?=mk_option($cfg['ioThreshold'],"5000","5 MB/s (default)")?>
+  <?=mk_option($cfg['ioThreshold'],"10000","10 MB/s (moderate)")?>
+  <?=mk_option($cfg['ioThreshold'],"25000","25 MB/s (tolerant)")?>
+  <?=mk_option($cfg['ioThreshold'],"50000","50 MB/s (aggressive)")?>
+  </select>
+
+:smart_mover_io:
+<blockquote class="inline_help">
+<p>How much read activity on a target disk counts as "busy" (in kB/s). When a disk's read throughput
+exceeds this value, Smart Mover will skip it and try again next cycle.</p>
+<ul>
+  <li><strong>1 MB/s</strong> - Very sensitive. Only moves when disk is completely idle.</li>
+  <li><strong>5 MB/s</strong> - Default. Good for AI/ML workloads and media streaming.</li>
+  <li><strong>50 MB/s</strong> - Aggressive. Will move files even during light disk activity.</li>
+</ul>
+</blockquote>
+:end
+
+_(Check Interval)_:
+: <select name="checkInterval">
+  <?=mk_option($cfg['checkInterval'],"10","10 seconds")?>
+  <?=mk_option($cfg['checkInterval'],"30","30 seconds (default)")?>
+  <?=mk_option($cfg['checkInterval'],"60","1 minute")?>
+  <?=mk_option($cfg['checkInterval'],"120","2 minutes")?>
+  <?=mk_option($cfg['checkInterval'],"300","5 minutes")?>
+  </select>
+
+:smart_mover_interval:
+<blockquote class="inline_help">
+<p>How often the daemon checks cache usage and disk activity. Shorter intervals mean faster
+response to idle windows, but slightly more CPU usage from iostat sampling.</p>
+</blockquote>
+:end
+
+_(Test Mode)_:
+: <select name="testMode">
+  <?=mk_option($cfg['testMode'],"no",_('No (move files)'))?>
+  <?=mk_option($cfg['testMode'],"yes",_('Yes (dry run - log only)'))?>
+  </select>
+
+:smart_mover_test:
+<blockquote class="inline_help">
+<p>When enabled, the daemon will log what it <em>would</em> move without actually moving anything.
+Use this to verify behavior before trusting it with your data.</p>
+</blockquote>
+:end
+
+_(Skip During Parity)_:
+: <select name="skipParity">
+  <?=mk_option($cfg['skipParity'],"yes",_('Yes (recommended)'))?>
+  <?=mk_option($cfg['skipParity'],"no",_('No'))?>
+  </select>
+
+:smart_mover_parity:
+<blockquote class="inline_help">
+<p>Skip all move operations while a parity check or rebuild is in progress.
+Moving files during parity operations increases rebuild time and disk wear.</p>
+</blockquote>
+:end
+
+_(Notifications)_:
+: <select name="notify">
+  <?=mk_option($cfg['notify'],"yes",_('Yes'))?>
+  <?=mk_option($cfg['notify'],"no",_('No'))?>
+  </select>
+
+:smart_mover_notify:
+<blockquote class="inline_help">
+<p>Send an Unraid notification after each move cycle with a summary of files moved and cache usage change.</p>
+</blockquote>
+:end
+
+&nbsp;
+: <span style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+    <input type="submit" name="#apply" value="_(Apply)_" id="btnApply">
+    <input type="button" value="_(Done)_" onclick="done()">
+    <button type="button" id="btnStartStop" class="button" style="padding: 4px 15px;" onclick="toggleDaemon()">
+      <i id="btnIcon" class="fa fa-<?=$daemonRunning ? 'stop' : 'play'?>"></i>
+      <span id="btnText"><?=$daemonRunning ? _('Stop Daemon') : _('Start Daemon')?></span>
+    </button>
+  </span>
+</form>
+
+<script>
+var isRunning = <?=$daemonRunning ? 'true' : 'false'?>;
+var pollingInterval = null;
+
+function updateStatus() {
+    $.get('/plugins/smart.mover/smart_mover.php', {check: 1, _: Date.now()}, function(data) {
+        var running = String(data).trim() === '1';
+        isRunning = running;
+        $('#statusIndicator').text(running ? 'Running' : 'Stopped')
+            .css('color', running ? 'var(--ui-color-success-700)' : 'var(--warning)');
+        $('#statusSpinner').css('visibility', running ? 'visible' : 'hidden');
+        $('#btnIcon').attr('class', 'fa fa-' + (running ? 'stop' : 'play'));
+        $('#btnText').text(running ? '<?=_("Stop Daemon")?>' : '<?=_("Start Daemon")?>');
+        $('#btnStartStop').prop('disabled', false);
+    });
+    $.get('/plugins/smart.mover/smart_mover.php', {cache: 1, _: Date.now()}, function(data) {
+        $('#cachePercent').text(String(data).trim());
+    });
+    $.get('/plugins/smart.mover/smart_mover.php', {stats: 1, _: Date.now()}, function(data) {
+        try {
+            var s = typeof data === 'string' ? JSON.parse(data) : data;
+            $('#filesMoved').text(s.moved);
+            $('#lastMove').text(s.lastMove);
+        } catch(e) {}
+    });
+}
+
+function toggleDaemon() {
+    $('#btnStartStop').prop('disabled', true);
+    var action = isRunning ? 'stop' : 'start';
+    $.post('/plugins/smart.mover/smart_mover.php', {action: action}, function() {
+        setTimeout(updateStatus, 2000);
+    });
+}
+
+function startPolling() {
+    updateStatus();
+    pollingInterval = setInterval(updateStatus, 5000);
+}
+
+$(function() {
+    startPolling();
+});
+
+$(window).on('beforeunload', function() {
+    if (pollingInterval) clearInterval(pollingInterval);
+});
+</script>
